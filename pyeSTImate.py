@@ -18,9 +18,9 @@ MOD_MIN_HZ = 0.25
 MOD_MAX_HZ = 25.0
 MIN_COHERENCE = 0.3
 
-STIMULI_DIR = r"C:\Users\DrSebastianKümmritz\Dropbox\03 H2 Think\Raumakustik-Studie 2025\05 Psychoakustische Messungen\Nonsens-Files"
+STIMULI_DIR = r"\Stimuli"
 USE_FIRST_HALF_ONLY = True
-SEARCH_MARGIN_S = 0.5          # Suchfenster für Alignment
+SEARCH_MARGIN_S = 2.0          # Suchfenster für Alignment
 PRE_ROLL_S = 0.05              # etwas vor dem gefundenen Start mitnehmen
 POST_ROLL_S = 0.05             # etwas nach dem Stimulusende mitnehmen
 
@@ -70,7 +70,8 @@ def find_best_channel_and_segment(stimulus: np.ndarray, recording_stereo: np.nda
     """
     best = None
 
-    for ch in [0, 1]:
+    # Alle vorhandenen Kanäle prüfen
+    for ch in range(recording_stereo.shape[1]):
         x = preprocess_channel(recording_stereo[:, ch])
         s = preprocess_channel(stimulus)
 
@@ -79,6 +80,7 @@ def find_best_channel_and_segment(stimulus: np.ndarray, recording_stereo: np.nda
 
         # Suchsignal muss mindestens so lang sein wie der Stimulus
         min_needed = len(s)
+        # Stimulus kann überall innerhalb des Suchfensters auftreten
         n = min(len(x), len(s) + int(round(SEARCH_MARGIN_S * fs)))
 
         if n < min_needed:
@@ -93,9 +95,13 @@ def find_best_channel_and_segment(stimulus: np.ndarray, recording_stereo: np.nda
         if best is None or score > best["score"]:
             best = {"ch": ch, "lag": lag, "score": score}
 
+    if best is None:
+        raise ValueError(
+                "Kein gültiger Stimulusabschnitt gefunden – Aufnahme erste Hälfte vermutlich zu kurz, zu leise oder Stimulus nicht enthalten."
+             )
     ch = best["ch"]
     lag = best["lag"]
-
+    
     start = max(0, lag - int(round(PRE_ROLL_S * fs)))
     stop = min(len(recording_stereo), lag + len(stimulus) + int(round(POST_ROLL_S * fs)))
 
@@ -250,7 +256,7 @@ def calc_sti_from_audio(reference: np.ndarray, degraded: np.ndarray, fs: int) ->
         cxy = np.clip(cxy, 0.0, 1.0)
 
         # Practical simplification:
-        # Use envelope coherence as modulation proxy.
+        # Modulation = sqrt(Kohärenz), Kohärenz bleibt für die Maskierung erhalten
         mtf_13 = third_octave_rms(np.sqrt(cxy), f_coh, centers)
         coh_13 = third_octave_rms(cxy, f_coh, centers)
 
@@ -274,15 +280,14 @@ def calc_sti_from_audio(reference: np.ndarray, degraded: np.ndarray, fs: int) ->
 
     octave_band_snr = np.nanmean(snr, axis=1)
 
-    w = np.array([0.129, 0.143, 0.114, 0.114, 0.186, 0.171, 0.143], dtype=float)
-
+    # Grundgewichte pro Oktave
+    base_w = np.array([0.129, 0.143, 0.114, 0.114, 0.186, 0.171, 0.143], dtype=float)
     octave_band_snr = octave_band_snr[valid_octave_bands]
     snr_counts = snr_counts[valid_octave_bands]
-    w = w[valid_octave_bands]
-
+    w = base_w[valid_octave_bands]
     alpha = 7.0 * (snr_counts / np.sum(snr_counts))
-
     sti = (np.sum(alpha * w * octave_band_snr) + 15.0) / 30.0
+
     return float(np.clip(sti, 0.0, 1.0))
 
 
@@ -359,7 +364,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-path = Path('/mnt/data/pyeSTImate_clean.py')
-path.write_text( clean_code, encoding='utf-8')
-print(path)
