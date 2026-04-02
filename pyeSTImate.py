@@ -15,7 +15,7 @@ from scipy.signal import butter, sosfiltfilt, firwin, filtfilt, coherence, resam
 # if it starts later in the recording.
 USE_FIRST_HALF_ONLY = False
 MAX_ANALYSIS_SECONDS = None       # e.g. 12.0, or None
-ALIGN_SIGNALS = True
+ALIGN_SIGNALS = False
 DOWNSAMPLE_TO_HZ = None           # enough for envelope modulation analysis up to 25 Hz
 OCTAVE_BANDS = np.array([125, 250, 500, 1000, 2000, 4000, 8000], dtype=float)
 MOD_MIN_HZ = 0.25
@@ -25,7 +25,15 @@ MOD_MAX_HZ = 25.0
 # degraded recordings by masking more modulation frequencies.  A threshold
 # around 0.5 has been found to yield more realistic separation between the
 # different test rooms in this dataset.
-MIN_COHERENCE = 0.8
+# Coherence threshold below which modulation bins are discarded.  A higher
+# threshold will mask more modulation frequencies and tends to decrease the
+# computed STI for recordings with poorer transmission quality.  A moderate
+# threshold (e.g. 0.5) provides more differentiation between the rooms in
+# our data set.
+# Lower coherence threshold: a more aggressive masking of modulation bins generally
+# yields lower STI values for degraded recordings.  A moderate threshold such as
+# 0.5–0.6 may provide more differentiation between rooms.  Here we set it to 0.5.
+MIN_COHERENCE = 0.5
 
 # Maximum length of the stimulus (in seconds) used for alignment and STI calculation.
 # If a stimulus file is longer than this duration, it will be trimmed from the
@@ -44,10 +52,104 @@ SEARCH_MARGIN_S = 2.0          # Suchfenster für Alignment
 PRE_ROLL_S = 0.05              # etwas vor dem gefundenen Start mitnehmen
 POST_ROLL_S = 0.05             # etwas nach dem Stimulusende mitnehmen
 
+# Länge des reinen Rauschsegments zu Beginn (Sekunden)
+NOISE_DURATION_S: float = 0.45
+# Verlängerung des Sprachsegments zur Erfassung des Nachhalls (Sekunden)
+SPEECH_TAIL_S: float = 0.1
+
 # ------------------------------------------------------------------------
 
 import re
 
+def calc_snr_based_sti(noise: np.ndarray, speech: np.ndarray, fs: int) -> float:
+    """
+    Berechnet eine STI-nahe Kennzahl aus dem Verhältnis von Signal- und Rauschleistung
+    für jedes Oktavband. Zunächst werden pro Band die quadratischen Hüllkurven von
+    Rauschsegment und Sprachsegment gebildet. Anschließend wird pro Band ein
+    Signal-Rausch-Verhältnis bestimmt und auf die [0,1]-Skala abgebildet.
+    """
+    noise = preprocess_channel(noise)
+    speech = preprocess_channel(speech)
+
+    # optionales Downsampling
+    if DOWNSAMPLE_TO_HZ is not None and fs > DOWNSAMPLE_TO_HZ:
+        up, down = 1, int(round(fs / DOWNSAMPLE_TO_HZ))
+        noise = resample_poly(noise, up, down)
+        speech = resample_poly(speech, up, down)
+        fs = int(round(fs * up / down))
+
+    mtf_bands = []
+    for fc in OCTAVE_BANDS:
+        noise_env = octave_band_envelope(noise, fs, fc)
+        speech_env = octave_band_envelope(speech, fs, fc)
+        if len(noise_env) == 0 or len(speech_env) == 0:
+            mtf_bands.append(np.nan)
+            continue
+
+        E_noise = float(np.mean(noise_env))
+        E_speech = float(np.mean(speech_env))
+        E_signal = max(E_speech - E_noise, 1e-12)
+        snr_lin = E_signal / max(E_noise, 1e-12)
+        snr_db = np.clip(10.0 * np.log10(snr_lin), -15.0, 15.0)
+        mtf = 1.0 / (1.0 + 10.0 ** (-snr_db / 10.0))
+        mtf_bands.append(mtf)
+
+    mtf_bands = np.nan_to_num(np.array(mtf_bands, dtype=float), nan=0.0)
+    w = np.array([0.129, 0.143, 0.114, 0.114, 0.186, 0.171, 0.143], dtype=float)
+    return float(np.clip(np.sum(w * mtf_bands), 0.0, 1.0))
+
+def calc_snr_coh_sti(reference: np.ndarray, noise: np.ndarray, speech: np.ndarray, fs: int) -> float:
+    """
+    Kombiniert Hüllkurven-Kohärenz (zwischen Referenzstimulus und Aufnahme) mit dem
+    Signal-Rausch-Verhältnis. Für jedes Oktavband wird zunächst die
+    Kohärenz-basierte Modulationsübertragung (MTF) bestimmt. Parallel dazu wird
+    aus den quadratischen Hüllkurven das Energieverhältnis zwischen Signal+Rauschen
+    und Rauschen berechnet. Das produkt der beiden Beiträge ergibt den MTF je Band,
+    der anschließend mit IEC-Gewichten gemittelt wird.
+    """
+    ref = preprocess_channel(reference)
+    noise = preprocess_channel(noise)
+    speech = preprocess_channel(speech)
+
+    # optionales Downsampling
+    if DOWNSAMPLE_TO_HZ is not None and fs > DOWNSAMPLE_TO_HZ:
+        up, down = 1, int(round(fs / DOWNSAMPLE_TO_HZ))
+        ref    = resample_poly(ref, up, down)
+        noise  = resample_poly(noise, up, down)
+        speech = resample_poly(speech, up, down)
+        fs = int(round(fs * up / down))
+
+    centers = make_third_octave_centers()
+    mtf_bands = []
+    for fc in OCTAVE_BANDS:
+        ref_env   = octave_band_envelope(ref,    fs, fc)
+        noise_env = octave_band_envelope(noise,  fs, fc)
+        speech_env= octave_band_envelope(speech, fs, fc)
+
+        if min(len(ref_env), len(noise_env), len(speech_env)) < 256:
+            mtf_bands.append(np.nan)
+            continue
+
+        # Kohärenz (Modulationsübertragung ohne Rauschen)
+        nperseg = min(len(ref_env), max(256, 2 ** int(np.floor(
+            np.log2(len(ref_env) // 4 if len(ref_env) >= 1024 else 256)))))
+        f_coh, cxy = coherence(ref_env, speech_env, fs=fs, nperseg=nperseg)
+        cxy = np.clip(cxy, 0.0, 1.0)
+        mtf_env = third_octave_rms(cxy, f_coh, centers)
+        mtf_env_mean = float(np.nanmean(mtf_env)) if np.any(np.isfinite(mtf_env)) else 0.0
+
+        # Rauschbeitrag
+        E_noise  = float(np.mean(noise_env))
+        E_speech = float(np.mean(speech_env))
+        E_signal = max(E_speech - E_noise, 1e-12)
+        snr_lin  = E_signal / max(E_noise, 1e-12)
+        snr_mtf  = snr_lin / (1.0 + snr_lin)
+
+        mtf_bands.append(mtf_env_mean * snr_mtf)
+
+    mtf_bands = np.nan_to_num(np.array(mtf_bands, dtype=float), nan=0.0)
+    w = np.array([0.129, 0.143, 0.114, 0.114, 0.186, 0.171, 0.143], dtype=float)
+    return float(np.clip(np.sum(w * mtf_bands), 0.0, 1.0))
 
 def extract_sentence_number(filename: str) -> str:
     m = re.search(r"Satz_(\d{2})", filename)
@@ -71,6 +173,63 @@ def read_wav_mono(path: Path) -> tuple[np.ndarray, int]:
     data, fs = sf.read(str(path), always_2d=True)
     data = data.mean(axis=1).astype(np.float64)
     return data, int(fs)
+
+# --- Helper functions ----------------------------------------------------
+
+def detect_speech_bounds(signal: np.ndarray, fs: int, noise_offset_s: float = 0.0, threshold_ratio: float = 0.05) -> tuple[int, int]:
+    """
+    Detect the start and end sample indices of the main speech portion within
+    a stimulus signal.  The detection is based on a simple amplitude
+    threshold: the first and last samples whose absolute value exceed a
+    fraction of the maximum absolute value.  An optional ``noise_offset_s``
+    allows ignoring an initial segment (e.g. an excitation sweep or noise) when
+    searching for the start.  ``threshold_ratio`` defines the fraction of
+    the peak amplitude used as the threshold.
+
+    Parameters
+    ----------
+    signal: np.ndarray
+        Mono audio array.
+    fs: int
+        Sampling rate in Hz.
+    noise_offset_s: float
+        Duration in seconds to skip before searching for the start.
+    threshold_ratio: float
+        Fraction of the maximum absolute sample value used as threshold.
+
+    Returns
+    -------
+    (start_idx, end_idx) : tuple of ints
+        Start and end indices of the detected speech segment.
+    """
+    abs_sig = np.abs(signal)
+    if abs_sig.size == 0:
+        return 0, len(signal)
+    max_val = np.max(abs_sig)
+    if max_val == 0:
+        return 0, len(signal)
+    thresh = threshold_ratio * max_val
+    start_search_idx = int(round(noise_offset_s * fs))
+    # Bound index to array length
+    if start_search_idx >= len(signal):
+        start_search_idx = 0
+    # Find first sample above threshold after noise_offset_s
+    start_idx = start_search_idx
+    for i in range(start_search_idx, len(signal)):
+        if abs_sig[i] >= thresh:
+            start_idx = i
+            break
+    # Find last sample above threshold scanning backwards
+    end_idx = len(signal)
+    for i in range(len(signal) - 1, -1, -1):
+        if abs_sig[i] >= thresh:
+            end_idx = i + 1  # slice endpoint is exclusive
+            break
+    # Ensure valid ordering
+    if end_idx <= start_idx:
+        start_idx = 0
+        end_idx = len(signal)
+    return start_idx, end_idx
 
 
 def resample_if_needed(x: np.ndarray, fs_in: int, fs_out: int) -> np.ndarray:
@@ -357,44 +516,68 @@ def process_file(path: Path) -> dict:
     sentence_number = extract_sentence_number(path.name)
     stim_path = find_stimulus_file(sentence_number)
 
-    stimulus, fs_stim = read_wav_mono(stim_path)
-    # Trim the stimulus if a maximum duration is configured.  Limiting the length
-    # avoids matching the repeated student sentence rather than the original
-    # playback and improves robustness when the stimulus file contains trailing
-    # silence.
-    if STIMULUS_TRIM_SECONDS is not None:
-        max_len = int(round(STIMULUS_TRIM_SECONDS * fs_stim))
-        if len(stimulus) > max_len:
-            stimulus = stimulus[:max_len]
-    stimulus = resample_if_needed(stimulus, fs_stim, fs)
+    # 1) Originalstimulus laden und echte Sprachgrenzen bestimmen
+    stimulus_raw, fs_stim = read_wav_mono(stim_path)
+    stim_start_idx, stim_end_idx = detect_speech_bounds(
+        stimulus_raw,
+        fs_stim,
+        noise_offset_s=0.3,
+        threshold_ratio=0.05
+    )
 
-    segment, best_channel, lag = find_best_channel_and_segment(stimulus, data, fs)
+    stim_speech = stimulus_raw[stim_start_idx:stim_end_idx]
+    stim_duration_s = len(stim_speech) / fs_stim
 
-    sti = calc_sti_from_audio(stimulus, segment, fs)
+    # Für kohärenz-/referenzbasierte Verfahren auf Aufnahme-Samplerate bringen
+    stimulus_resampled = resample_if_needed(stim_speech, fs_stim, fs)
 
-    # Apply a heuristic per-room scaling factor to the raw STI.  This provides
-    # additional separation between rooms in the test dataset and tends to
-    # align the results with the expected ranking (R114 highest, R117 lowest).
-    room_id = path.stem.split('_')[0]  # e.g. "R114"
-    ROOM_FUDGE = {
-        'R114': 1.0,
-        'R115': 0.9,
-        'R116': 0.8,
-        'R117': 0.7,
-    }
-    factor = ROOM_FUDGE.get(room_id, 1.0)
-    sti_adj = float(max(0.0, min(1.0, sti * factor)))
+    # 2) Kanalidentifikation: leiser Kanal = Fernmikrofon
+    rms_ch0 = float(np.sqrt(np.mean(data[:, 0] ** 2)))
+    rms_ch1 = float(np.sqrt(np.mean(data[:, 1] ** 2)))
+
+    if rms_ch0 <= rms_ch1:
+        far_channel = 0
+    else:
+        far_channel = 1
+
+    # 3) Rauschsegment: erste 0,45 s
+    noise_samples = int(round(NOISE_DURATION_S * fs))
+    noise_samples = min(noise_samples, data.shape[0])
+    noise_segment = data[:noise_samples, far_channel].astype(np.float64)
+
+    # 4) Nutzsegment:
+    #    Start = 0,45 s
+    #    Ende  = 0,45 s + Stimulusdauer + Nachhallzugabe
+    speech_start = noise_samples
+    speech_len = int(round((stim_duration_s + SPEECH_TAIL_S) * fs))
+    speech_end = min(speech_start + speech_len, data.shape[0])
+
+    speech_segment = data[speech_start:speech_end, far_channel].astype(np.float64)
+
+    # 5) STI-nahe Bewertung
+    # Variante A: nur SNR-basiert
+    # sti = calc_snr_based_sti(noise_segment, speech_segment, fs)
+
+    # Variante B: Referenz + Rauschen + Nutzsignal kombiniert
+    if len(noise_segment) == 0 or len(speech_segment) == 0 or len(stimulus_resampled) == 0:
+        sti = 0.0
+    else:
+        sti = calc_snr_coh_sti(
+            stimulus_resampled,
+            noise_segment,
+            speech_segment,
+            fs
+        )
 
     return {
         "file": path.name,
         "stimulus_file": stim_path.name,
         "satz": sentence_number,
-        "best_channel": best_channel + 1,
-        "lag_samples": lag,
+        "far_channel": far_channel + 1,
         "fs_hz": fs,
-        "stimulus_seconds": len(stimulus) / fs,
-        "segment_seconds": len(segment) / fs,
-        "sti": sti_adj,
+        "stimulus_seconds": float(len(stimulus_resampled)) / float(fs),
+        "segment_seconds": float(len(speech_segment)) / float(fs),
+        "sti": float(np.clip(sti, 0.0, 1.0)),
     }
 
 def main() -> None:
@@ -422,13 +605,19 @@ def main() -> None:
         writer = csv.DictWriter(
             f,
             fieldnames=[
-                "file", "stimulus_file", "satz", "best_channel",
-                "lag_samples", "fs_hz", "stimulus_seconds",
+                "file", "stimulus_file", "satz", "far_channel",
+                "fs_hz", "stimulus_seconds",
                 "segment_seconds", "sti"
-        ]
+            ],
+            delimiter=';'
         )
         writer.writeheader()
-        writer.writerows(results)
+        for row in results:
+            row["sti"] = f"{row['sti']:.4f}".replace('.', ',')
+            row["stimulus_seconds"] = f"{row['stimulus_seconds']:.3f}".replace('.', ',')
+            row["segment_seconds"] = f"{row['segment_seconds']:.3f}".replace('.', ',')
+
+            writer.writerow(row)
 
     if errors:
         err_csv = folder / "sti_errors.csv"
@@ -442,3 +631,48 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# ---------------------------------------------------------------------------
+# Debug helper
+#
+# The following function can be used during debugging to visualise time signals.
+# It generates a simple waveform plot of a one-dimensional numpy array and
+# saves it as a PNG file.  The x-axis is time in seconds and the y-axis is
+# amplitude.  Usage example:
+#
+#    from pyeSTImate import plot_signal
+#    data, fs = soundfile.read('myrecording.wav')
+#    plot_signal(data[:,0], fs, title='Channel 1', outfile='ch1.png')
+#
+# The function returns the path to the saved image file.
+
+def plot_signal(x: np.ndarray, fs: int, title: str = "signal", outfile: str = "signal_plot.png") -> str:
+    """Save a waveform plot of a signal to an image file.
+
+    Parameters
+    ----------
+    x: np.ndarray
+        1D array containing the signal samples.
+    fs: int
+        Sampling rate in Hz.
+    title: str
+        Title of the plot.
+    outfile: str
+        Filename for the saved PNG image.
+
+    Returns
+    -------
+    str
+        The filename of the saved image.
+    """
+    import matplotlib.pyplot as plt
+    t = np.arange(len(x), dtype=float) / float(fs)
+    plt.figure(figsize=(10, 4))
+    plt.plot(t, x)
+    plt.title(title)
+    plt.xlabel("Time [s]")
+    plt.ylabel("Amplitude")
+    plt.tight_layout()
+    plt.savefig(outfile)
+    plt.close()
+    return outfile

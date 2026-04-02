@@ -1,0 +1,19 @@
+# alle WAVs ignorieren
+*.wav
+
+# gewünschte Dateien explizit erlauben
+!R114_Kind_5_Sam_Take_01_Satz_33.wav
+!R114_Kind_8_Mia_Take_01_Satz_26.wav
+!R115_Kind_5_Sam_Take_01_Satz_15.wav
+!R115_Kind_8_Mia_Take_01_Satz_33.wav
+!R116_Kind_5_Sam_Take_01_Satz_25.wav
+!R116_Kind_8_Mia_Take_01_Satz_41.wav
+!R117_Kind_4_Sam_Take_01_Satz_09.wav
+!R117_Kind_8_Mia_Take_01_Satz_10.wav
+!Stimuli/09 Die Katze schreibt zahlen.wav
+!Stimuli/10 Die Lampe tanzt schnell.wav
+!Stimuli/15 Bitte gieß den Stein_Charlotte.wav
+!Stimuli/25 Der Schnee brennt morgen_Antoni.wav
+!Stimuli/26 Lege die Angst auf den Tisch_Antoni.wav
+!Stimuli/33 Öffne mir den Montag_Matilda.wav
+!Stimuli/41 Zeig mir den Schlaf_Bill.wav
